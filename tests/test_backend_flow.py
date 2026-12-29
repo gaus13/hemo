@@ -1,5 +1,6 @@
 import os
 import unittest
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 from fastapi import HTTPException
@@ -950,8 +951,36 @@ class BackendFlowTests(unittest.TestCase):
                     }
                 )
 
-                requester_event = requester_socket.receive_json()
-                donor_event = donor_socket.receive_json()
+                ack_event = None
+                while ack_event is None:
+                    event = requester_socket.receive_json()
+                    if event["type"] == "message_ack":
+                        ack_event = event
+
+                self.assertEqual(
+                    ack_event["type"],
+                    "message_ack",
+                )
+                self.assertEqual(
+                    ack_event["client_message_id"],
+                    "exchange-message-1",
+                )
+                self.assertEqual(
+                    ack_event["status"],
+                    "saved",
+                )
+
+                requester_event = None
+                while requester_event is None:
+                    event = requester_socket.receive_json()
+                    if event["type"] == "message":
+                        requester_event = event
+
+                donor_event = None
+                while donor_event is None:
+                    event = donor_socket.receive_json()
+                    if event["type"] == "message":
+                        donor_event = event
 
                 self.assertEqual(
                     requester_event["type"],
@@ -965,6 +994,248 @@ class BackendFlowTests(unittest.TestCase):
                     donor_event["message"]["message_text"],
                     "I can donate tomorrow.",
                 )
+
+                requester_socket.send_json(
+                    {
+                        "client_message_id": "exchange-message-1",
+                        "message_text": "I can donate tomorrow.",
+                    }
+                )
+
+                duplicate_ack = None
+                while duplicate_ack is None:
+                    event = requester_socket.receive_json()
+                    if event["type"] == "message_ack":
+                        duplicate_ack = event
+
+                self.assertEqual(
+                    duplicate_ack["type"],
+                    "message_ack",
+                )
+                self.assertEqual(
+                    duplicate_ack["message_id"],
+                    ack_event["message_id"],
+                )
+
+                mark_read_response = client.post(
+                    f"/chat/requests/{request_id}/read",
+                    headers=donor_headers,
+                )
+                self.assertEqual(
+                    mark_read_response.status_code,
+                    200,
+                    mark_read_response.text,
+                )
+                self.assertEqual(
+                    mark_read_response.json()["messages_marked_read"],
+                    1,
+                )
+
+                read_event = None
+                while read_event is None:
+                    event = requester_socket.receive_json()
+                    if event["type"] == "read_receipt":
+                        read_event = event
+
+                self.assertEqual(
+                    read_event["type"],
+                    "read_receipt",
+                )
+                self.assertEqual(
+                    read_event["request_id"],
+                    request_id,
+                )
+                self.assertEqual(
+                    read_event["reader_user_id"],
+                    mark_read_response.json()["reader_user_id"],
+                )
+
+                with patch(
+                    "app.api.routes.chat.publish_chat_event",
+                    new_callable=AsyncMock,
+                    return_value=False,
+                ) as publish_mock:
+                    requester_socket.send_json(
+                        {
+                            "client_message_id": "redis-outage-message-1",
+                            "message_text": "Save this despite Redis outage.",
+                        }
+                    )
+
+                    saved_ack = None
+                    while saved_ack is None:
+                        event = requester_socket.receive_json()
+                        if event["type"] == "message_ack":
+                            saved_ack = event
+
+                    delivery_notice = None
+                    while delivery_notice is None:
+                        event = requester_socket.receive_json()
+                        if event["type"] == "delivery_pending":
+                            delivery_notice = event
+
+                self.assertEqual(saved_ack["status"], "saved")
+                self.assertEqual(
+                    delivery_notice["message_id"],
+                    saved_ack["message_id"],
+                )
+                publish_mock.assert_awaited_once()
+
+                history_response = client.get(
+                    f"/chat/requests/{request_id}/messages",
+                    headers=requester_headers,
+                )
+                self.assertEqual(
+                    history_response.status_code,
+                    200,
+                    history_response.text,
+                )
+                self.assertTrue(
+                    any(
+                        message["client_message_id"] == "redis-outage-message-1"
+                        for message in history_response.json()
+                    )
+                )
+
+    def test_chat_unread_counts_and_mark_read(self):
+        requester_token = self._create_user_and_login("read-requester@example.com")
+        donor_token = self._create_user_and_login("read-donor@example.com")
+        outsider_token = self._create_user_and_login("read-outsider@example.com")
+
+        requester_headers = {"Authorization": f"Bearer {requester_token}"}
+        donor_headers = {"Authorization": f"Bearer {donor_token}"}
+        outsider_headers = {"Authorization": f"Bearer {outsider_token}"}
+
+        self._create_requester_profile(requester_headers)
+        self._create_donor_profile(
+            donor_headers,
+            full_name="Read Test Donor",
+            blood_group="O+",
+            is_available=True,
+        )
+
+        blood_request = self._create_blood_request(
+            requester_headers,
+            blood_group="O+",
+        )
+        request_id = blood_request["id"]
+
+        volunteer_response = client.post(
+            f"/volunteer/{request_id}",
+            headers=donor_headers,
+        )
+        self.assertEqual(
+            volunteer_response.status_code,
+            201,
+            volunteer_response.text,
+        )
+
+        volunteer_id = volunteer_response.json()["id"]
+
+        accept_response = client.patch(
+            f"/volunteer/{volunteer_id}/accept",
+            headers=requester_headers,
+        )
+        self.assertEqual(
+            accept_response.status_code,
+            200,
+            accept_response.text,
+        )
+
+        db = TestingSessionLocal()
+        try:
+            donor = db.query(User).filter(User.email == "read-donor@example.com").one()
+
+            db.add(
+                ChatMessage(
+                    request_id=request_id,
+                    sender_user_id=donor.id,
+                    message_text="Unread test message",
+                    client_message_id="read-test-message-1",
+                )
+            )
+            db.commit()
+        finally:
+            db.close()
+
+        unread_response = client.get(
+            "/chat/unread-counts",
+            headers=requester_headers,
+        )
+        self.assertEqual(
+            unread_response.status_code,
+            200,
+            unread_response.text,
+        )
+        self.assertEqual(
+            unread_response.json()["total_unread"],
+            1,
+        )
+        self.assertEqual(
+            unread_response.json()["conversations"],
+            [
+                {
+                    "request_id": request_id,
+                    "unread_count": 1,
+                }
+            ],
+        )
+
+        sender_unread_response = client.get(
+            "/chat/unread-counts",
+            headers=donor_headers,
+        )
+        self.assertEqual(
+            sender_unread_response.json()["total_unread"],
+            0,
+        )
+
+        outsider_read_response = client.post(
+            f"/chat/requests/{request_id}/read",
+            headers=outsider_headers,
+        )
+        self.assertEqual(
+            outsider_read_response.status_code,
+            403,
+            outsider_read_response.text,
+        )
+
+        mark_read_response = client.post(
+            f"/chat/requests/{request_id}/read",
+            headers=requester_headers,
+        )
+        self.assertEqual(
+            mark_read_response.status_code,
+            200,
+            mark_read_response.text,
+        )
+        self.assertEqual(
+            mark_read_response.json()["messages_marked_read"],
+            1,
+        )
+
+        unread_after_read = client.get(
+            "/chat/unread-counts",
+            headers=requester_headers,
+        )
+        self.assertEqual(
+            unread_after_read.json()["total_unread"],
+            0,
+        )
+
+        db = TestingSessionLocal()
+        try:
+            message = (
+                db.query(ChatMessage)
+                .filter(
+                    ChatMessage.request_id == request_id,
+                    ChatMessage.client_message_id == "read-test-message-1",
+                )
+                .one()
+            )
+            self.assertIsNotNone(message.read_at)
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":

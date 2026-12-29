@@ -11,9 +11,7 @@ from starlette.websockets import WebSocketDisconnect
 
 class ChatConnectionManager:
     def __init__(self):
-        self.connections = defaultdict(
-            lambda: defaultdict(set)
-        )
+        self.connections = defaultdict(lambda: defaultdict(set))
 
     async def connect(
         self,
@@ -48,6 +46,20 @@ class ChatConnectionManager:
         if not request_connections:
             del self.connections[request_id]
 
+    """This prevents one disconnecting socket from marking a user offline while another tab remains connected."""
+
+    def is_user_connected(
+        self,
+        request_id: int,
+        user_id: int,
+    ) -> bool:
+        request_connections = self.connections.get(request_id)
+        if request_connections is None:
+            return False
+
+        user_connections = request_connections.get(user_id)
+        return bool(user_connections)
+
     async def broadcast(
         self,
         request_id: int,
@@ -68,9 +80,7 @@ class ChatConnectionManager:
                     WebSocketDisconnect,
                     RuntimeError,
                 ):
-                    dead_connections.append(
-                        (user_id, websocket)
-                    )
+                    dead_connections.append((user_id, websocket))
 
         for user_id, websocket in dead_connections:
             self.disconnect(
@@ -80,12 +90,8 @@ class ChatConnectionManager:
             )
 
     async def close_all(self) -> None:
-        for request_id, request_connections in list(
-            self.connections.items()
-        ):
-            for user_id, user_connections in list(
-                request_connections.items()
-            ):
+        for request_id, request_connections in list(self.connections.items()):
+            for user_id, user_connections in list(request_connections.items()):
                 for websocket in list(user_connections):
                     try:
                         await websocket.close(

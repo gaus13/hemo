@@ -57,8 +57,18 @@ async def run_chat_pubsub_listener(
                 if message["type"] != "pmessage":
                     continue
 
-                event = json.loads(message["data"])
-                request_id = int(event["request_id"])
+                try:
+                    event = json.loads(message["data"])
+                    request_id = int(event["request_id"])
+
+                except(
+                    json.JSONDecodeError,
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                ):
+                    logger.warning("Ignoring invalid chat pub/sub event")
+                    continue
 
                 await chat_manager.broadcast(
                     request_id=request_id,
@@ -68,9 +78,20 @@ async def run_chat_pubsub_listener(
         except asyncio.CancelledError:
             raise
 
-        except (RedisError, json.JSONDecodeError, KeyError, ValueError):
-            logger.exception("Chat Pub/Sub listener failed")
+        except RedisError:
+            ready_event.clear()
+            logger.exception(
+                "Chat Pub/Sub unavailable; retrying soon"
+            )
             await asyncio.sleep(1)
 
+        # except (RedisError, json.JSONDecodeError, KeyError, ValueError):
+        #     logger.exception("Chat Pub/Sub listener failed")
+        #     await asyncio.sleep(1)
+
         finally:
-            await pubsub.aclose()
+            try:
+                await pubsub.aclose()
+            except RedisError:
+                logger.debug("Error closing Pub/Sub connection")
+            # await pubsub.aclose()
